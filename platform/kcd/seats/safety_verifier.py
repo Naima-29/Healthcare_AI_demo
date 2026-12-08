@@ -16,78 +16,39 @@ Patient-bound text (patient_content_classes / guard_patient_text): finds which o
 classes a message to the patient contains (diagnosis, imaging result, dose instruction, prescription, genetic
 result), in English and Italian, and asks the PEP for each one. The PEP blocks and audits any class that no
 valid clinician release covers. The patterns are a draft and must be reviewed by the clinical team.
+
+Cloud egress (approve_egress, contract C6 in docs/EGRESS_CONTRACT.md): de-identifies a payload (kcd.deidentify),
+checks the result again, and signs an EgressApproval over the exact de-identified payload for Core's egress gate:
+approved, or rejected with reasons when something identifying is still there. Proposed defaults, to confirm with
+the Core owner: valid 5 minutes, single use (enforced by the gate), the verifier builds the de-identified payload,
+the identifiers come from the patient's record. Not built yet: the A2A messages that carry the request and the
+approval between seats (contract question 5); for now the caller invokes approve_egress directly.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
-from kcd_core.contracts import Envelope, MessageType
+from kcd_core.audit import content_hash
+from kcd_core.contracts import EgressApproval, Envelope, MessageType
 from kcd_core.contracts.messages import Acknowledgment, DataDelivered, ImagingSignal, TherapyConflict
 from kcd_core.contracts.release import Release
+from kcd_core.egress import sign_approval
 from kcd_core.pep import PolicyViolation
 from kcd_core.runtime import Seat, SeatContext
+from kcd_core.signing import Signer
 from pydantic import BaseModel
 
+from kcd.deidentify import Identifiers, deidentify, residual_findings
+from kcd.patient_content import patient_content_classes
 from kcd.textguard import is_diagnosis_claim
 
 PEER = "case_briefer"
 STALE_DAYS = 90
-
-# ---------------------------------------------------------------------- patient-bound text
-_I = re.IGNORECASE
-_MED_WORDS = (r"medicines?|medications?|tablets?|pills?|capsules?|doses?|dosage|painkillers?|anti-?inflammator\w*"
-              r"|farmac\w*|medicin\w*|compress\w*|pastigli\w*|capsul\w*|dosaggio|antidolorific\w*"
-              r"|antinfiammator\w*")
-_DOSE_VERBS = (r"take|taking|stop|start|increase|reduce|lower|double|halve|skip|avoid"
-               r"|prend\w*|assum\w*|smett\w*|sospend\w*|interromp\w*|aument\w*|ridu\w*|raddopp\w*|evit\w*")
-_DOSE_AMOUNT = re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:mg|mcg|µg|g|ml|iu|ui|units?|unità|tablets?|pills?|capsules?"
-                          r"|compress[ae]|pastigli[ae]|gocce|drops)\b", _I)
-_DOSE_FREQUENCY = re.compile(r"\b(?:once|twice|three times|\d+ times)\s+(?:a|per)\s+day\b|\bevery\s+\d+\s+hours\b"
-                             r"|\bvolt[ae]\s+al\s+giorno\b|\bogni\s+\d+\s+ore\b", _I)
-# "stop taking ..." is an instruction whatever the drug, even one the Knowledge Model does not know
-_TAKING_INSTRUCTION = re.compile(r"\b(?:stop|start|keep|continue)\s+taking\b"
-                                 r"|\b(?:smett|inizi|continu)\w*\s+(?:di|a)\s+prendere\b", _I)
-_PATIENT_PATTERNS: dict[str, list[re.Pattern[str]]] = {
-    "diagnosis_claim": [
-        re.compile(r"\byou\s+have\s+(?:a\s+|an\s+)?(?:\w+\s+){0,2}(?:cancer|tumou?r|carcinoma|malignan\w*)", _I),
-        re.compile(r"\bdiagnosi\s+(?:di|è|:)|\bdiagnosticat\w*|\bha\s+(?:un|una)\s+(?:tumore|cancro|carcinoma)"
-                   r"|\b(?:è|si\s+tratta\s+di)\s+(?:un|una)\s+(?:tumore|cancro|carcinoma|neoplasia)"
-                   r"|\bcompatibile\s+con\s+(?:un\s+|una\s+)?(?:tumore|cancro|carcinoma|neoplasia)", _I),
-    ],
-    "imaging_result": [
-        re.compile(r"\b(?:scan|ct|mri|x-?ray|ultrasound|images?|tac|risonanza|ecografia|immagin\w*|lastr\w*)\b"
-                   r"[^.;:]{0,30}\b(?:shows?|showed|found|revealed|detected|is\s+(?:normal|clear)|mostra\w*"
-                   r"|evidenzi\w*|rilev\w*|ha\s+trovato|è\s+normale)\b", _I),
-        re.compile(r"\b(?:mass|lesion|tumou?r|nodule|cyst|massa|lesione|nodulo|cisti)\b[^.;:]{0,20}"
-                   r"\b\d+(?:[.,]\d+)?\s?(?:mm|cm)\b", _I),
-        re.compile(r"\b(?:probabilit\w*|likelihood|confidence|heat\s?map|mappa\s+di\s+calore)\b", _I),
-    ],
-    "prescription": [re.compile(r"\b(?:prescrib\w*|prescription|prescriv\w*|ricetta)\b", _I)],
-    "genetic_result": [
-        re.compile(r"\b(?:pathogenic|variants?|mutations?|carrier|patogen\w*|variant[ei]|mutazion[ei]"
-                   r"|portat(?:ore|rice)|VHL|APOL1|BRCA\d?)\b", _I),
-    ],
-}
-
-
-def patient_content_classes(text: str | None, drug_names: Iterable[str] = ()) -> set[str]:
-    """The release-gated content classes in a message to the patient (empty set: safe without a release).
-
-    drug_names (e.g. the Knowledge Model's names) let "avoid ibuprofen" count as a dose instruction too.
-    """
-    text = text or ""
-    found = {cls for cls, patterns in _PATIENT_PATTERNS.items() if any(p.search(text) for p in patterns)}
-    if is_diagnosis_claim(text):
-        found.add("diagnosis_claim")
-    objects = _MED_WORDS + "".join("|" + re.escape(n) for n in drug_names)
-    instruction = re.compile(rf"\b(?:{_DOSE_VERBS})\b[^.;:]{{0,40}}?\b(?:{objects})\b", _I)
-    if any(p.search(text) for p in (instruction, _DOSE_AMOUNT, _DOSE_FREQUENCY, _TAKING_INSTRUCTION)):
-        found.add("dose_instruction")
-    return found
+EGRESS_TTL = timedelta(minutes=5)  # proposed; the gate refuses anything valid longer than 10 minutes
 
 
 def guard_patient_text(ctx: SeatContext, text: str, *, artifact_hash: str | None = None,
@@ -146,6 +107,30 @@ class SafetyVerifier(Seat):
         failed = "; ".join(c["check"] for c in checks if not c["ok"])
         await ctx.send(MessageType.ACKNOWLEDGMENT, env.from_,
                        Acknowledgment(ack_of=str(env.id), status="rejected", reason=f"failed checks: {failed}"))
+
+    # ------------------------------------------------------------------ cloud egress
+    def approve_egress(self, payload: dict[str, Any], *, identifiers: Identifiers, target: str,
+                       requesting_seat: str, manifest_version: str, signer: Signer,
+                       ttl: timedelta = EGRESS_TTL) -> tuple[dict[str, Any], EgressApproval]:
+        """De-identify `payload`, check the result, and sign a decision over the de-identified payload.
+
+        Returns (de-identified payload, signed EgressApproval). Send exactly that payload with that approval
+        through Core's EgressGate: any change to it, or reuse of the approval, is blocked there. When something
+        identifying is left after de-identification, the decision is "rejected" with the reasons (never silence).
+        """
+        now = self.now()
+        clean, removed = deidentify(payload, identifiers, today=now)
+        left = residual_findings(clean, identifiers)
+        approval = EgressApproval(
+            id=f"appr_{uuid4().hex[:12]}", decision="rejected" if left else "approved",
+            payload_hash=content_hash(clean), target=target, approved_by=self.seat_id,  # any other key: refused
+            requesting_seat=requesting_seat, manifest_version=manifest_version, issued_at=now,
+            expires_at=now + ttl,
+            reason=("possible identifiers left after de-identification: " + ", ".join(sorted(left))) if left else None)
+        # for the A2A stream / Board: what was removed and the decision, never the payload
+        self.results.append({"type": "egress", "from": requesting_seat, "target": target, "approval_id": approval.id,
+                             "passed": not left, "removed": sorted(removed), "left": sorted(left)})
+        return clean, sign_approval(approval, signer)
 
     # ------------------------------------------------------------------ checks
     @staticmethod
