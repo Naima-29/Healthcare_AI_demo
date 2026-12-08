@@ -148,6 +148,8 @@ async def desk(catalog: PolicyCatalog, registry: ManifestRegistry):  # type: ign
 #   gets its own throwaway schema with the real migrations applied.
 # ---------------------------------------------------------------------------
 
+import asyncio  # noqa: E402
+import functools  # noqa: E402
 import os  # noqa: E402
 import uuid  # noqa: E402
 
@@ -156,6 +158,7 @@ TEST_NATS = os.environ.get("KCD_TEST_NATS_URL", "nats://localhost:4222")
 MIGRATIONS = ROOT / "infra" / "migrations"
 
 
+@functools.cache  # checked once per run: an unreachable server costs seconds per attempt
 def _pg_available() -> bool:
     try:
         import psycopg
@@ -196,7 +199,8 @@ async def nats_js():  # type: ignore[no-untyped-def]
     import nats
 
     try:
-        nc = await nats.connect(TEST_NATS, connect_timeout=1, max_reconnect_attempts=0)
+        # allow_reconnect=False: without it the client keeps retrying the first connection when nothing listens
+        nc = await asyncio.wait_for(nats.connect(TEST_NATS, connect_timeout=1, allow_reconnect=False), 5)
     except Exception:  # noqa: BLE001
         pytest.skip(f"NATS not reachable at {TEST_NATS}")
     js = nc.jetstream()

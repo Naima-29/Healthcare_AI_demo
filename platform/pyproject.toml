@@ -14,7 +14,7 @@ dependencies = [
 dicom = ["pydicom>=2.4"]
 postgres = ["psycopg[binary]>=3.1"]
 media = [
-    "av==18.1.0",
+    "av==18.1.1",  # 18.1.0 was yanked: memory corruption decoding some audio
     "faster-whisper>=1.1",
     "pytesseract>=0.3.13",
 ]
