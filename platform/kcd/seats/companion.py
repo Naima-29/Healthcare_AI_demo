@@ -177,7 +177,7 @@ def companion_tools(
     wearables_consent: Callable[[str], bool] | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """Build local tool adapters; production deployments replace them with MCP clients."""
-    summaries = dict(wearables or {})
+    summaries = wearables if wearables is not None else {}  # live: patients can be added later
 
     async def red_flags(**kwargs: Any) -> dict[str, Any] | None:
         return km.red_flags(**kwargs)

@@ -120,7 +120,7 @@ function renderPatients() {
   const board = S.data.board || [], open = (id) => board.filter((i) => i.patient_id === id && i.status === 'open');
   const me = cur(), total = board.filter((i) => i.status === 'open').length, others = total - open(S.patient).length;
   el.innerHTML = `<button class="pt on" id="pt-btn" aria-haspopup="listbox" aria-expanded="${!!S.pop}"><span class="av">${esc(me.initials)}</span><span class="who"><b>${esc(me.name)}</b><small>${me.age}, ${esc(me.headline)}</small></span><span class="chev">▾</span>${others ? `<i class="n" title="${others} open item${others > 1 ? 's' : ''} for other patients">${others}</i>` : ''}</button>
-    ${S.pop ? `<div class="pop" role="listbox"><input id="pt-q" placeholder="Find a patient (${S.data.patients.length})" autocomplete="off" value="${esc(S.popQ || '')}"><div class="pop-list">${patientRows(open)}</div></div>` : ''}`;
+    ${S.pop ? `<div class="pop" role="listbox"><input id="pt-q" placeholder="Find a patient (${S.data.patients.length})" autocomplete="off" value="${esc(S.popQ || '')}"><div class="pop-list">${patientRows(open)}</div><button class="add-pt" id="add-pt">＋ Add a patient</button></div>` : ''}`;
   $('#pt-btn').onclick = (e) => { e.stopPropagation(); S.pop = !S.pop; S.popQ = ''; renderPatients(); $('#pt-q')?.focus(); };
   const q = $('#pt-q');
   if (q) {
@@ -129,6 +129,8 @@ function renderPatients() {
     q.setSelectionRange(q.value.length, q.value.length);
   }
   wirePop();
+  const add = $('#add-pt');
+  if (add) add.onclick = () => { closePop(); $('#tabs [data-view="tools"]').click(); setTimeout(() => $('#add-patient')?.scrollIntoView({ behavior: 'smooth' }), 50); };
 }
 function patientRows(open) {
   const board = S.data.board || [], term = (S.popQ || '').toLowerCase();

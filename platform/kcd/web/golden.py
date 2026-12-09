@@ -63,9 +63,10 @@ def _age(born: str, today: datetime = DEMO_NOW) -> int:
     return today.year - b.year - ((today.month, today.day) < (b.month, b.day))
 
 
-def patients_view() -> list[dict[str, Any]]:
+def patients_view(session: Session) -> list[dict[str, Any]]:
+    """Marco, Sofia, and any patient added from the browser."""
     return [{"id": pid, "age": _age(p["born"]), **{k: v for k, v in p.items() if k not in ("born", "study")}}
-            for pid, p in PATIENTS.items()]
+            for pid, p in session.patients.items()]
 
 
 async def run_step(session: Session, n: int, patient: str | None = None, *, pace: float = 0.7) -> None:
@@ -73,7 +74,7 @@ async def run_step(session: Session, n: int, patient: str | None = None, *, pace
     if step is None:
         raise ValueError(f"no golden path step {n}")
     pid = session._patient(patient)  # noqa: SLF001 - the same validation as every door
-    p = PATIENTS[pid]
+    p = session.patients[pid]
     session.running = (n, pid)
     session.hub.publish("scenario", {"op": "step", "n": n, "patient": pid, "title": step["title"]})
     try:
@@ -87,11 +88,17 @@ async def run_step(session: Session, n: int, patient: str | None = None, *, pace
                 await asyncio.sleep(pace)
                 await session.attach_lab(patient=pid)
         elif n == 3:
-            await session.read_study(p["study"], pid)
+            if p["study"] is None and not session.has_ct(pid):
+                _skipped(session, pid, "no CT on file (upload one to read it)")
+            else:
+                await session.read_study(p["study"], pid)
         elif n == 4:
-            await session.briefer.request_genomics(session._ctx("case_briefer"), patient_id=pid,  # noqa: SLF001
-                                                   episode_id=session.companion.episode(pid))
-            await session.drain()
+            if not session.has_panel(pid):
+                _skipped(session, pid, "no DNA panel on file")
+            else:
+                await session.briefer.request_genomics(session._ctx("case_briefer"), patient_id=pid,  # noqa: SLF001
+                                                       episode_id=session.companion.episode(pid))
+                await session.drain()
         elif n == 5:
             try:
                 await session.briefer.publish_case_pack(session._ctx("case_briefer"), patient_id=pid)  # noqa: SLF001
@@ -102,6 +109,10 @@ async def run_step(session: Session, n: int, patient: str | None = None, *, pace
         session.hub.publish("scenario", {"op": "done", "n": n, "patient": pid})
     finally:
         session.running = None
+
+
+def _skipped(session: Session, pid: str, why: str) -> None:
+    session.hub.publish("note", {"seat": "desk", "patient": pid, "text": f"Step skipped for {pid}: {why}."})
 
 
 async def autoplay(session: Session, patient: str | None = None, *, pace: float = 0.7, gap: float = 1.0) -> None:

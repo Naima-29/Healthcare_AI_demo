@@ -434,3 +434,14 @@ table.t td { padding: 9px 8px; }
 .kind.k-alert { background: var(--coral-bg); color: var(--coral); }
 .kind.k-dec { background: var(--amber-bg); color: var(--amber-d); }
 .kind.k-data { background: var(--teal-bg); color: var(--teal-d); }
+
+/* Admin: add a patient */
+.apform { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 14px; margin-top: 10px; }
+.apform label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.apform .wide { grid-column: 1 / -1; }
+.apform input, .apform select, .apform textarea { border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; background: #fff; color: var(--text); font-size: 13px; }
+.apform textarea { resize: vertical; }
+.apform .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.apform .chipx { border: 1px dashed var(--line); background: var(--paper); border-radius: 999px; padding: 2px 9px; font-size: 11.5px; cursor: pointer; }
+.add-pt { display: block; width: 100%; text-align: left; border: 0; border-top: 1px solid var(--line); background: var(--paper); padding: 9px 12px; color: var(--teal-d); font-weight: 600; cursor: pointer; }
+.add-pt:hover { background: var(--teal-bg); }
