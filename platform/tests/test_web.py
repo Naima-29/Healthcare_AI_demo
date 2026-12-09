@@ -384,3 +384,72 @@ def test_bad_requests_get_a_readable_error(client: TestClient) -> None:
     assert client.post("/api/scenario/step", json={"n": 99}).status_code == 422
     r = client.post("/api/scenario/step", json={"n": 5, "patient": SOFIA, "wait": True})
     assert r.status_code == 409 and "nothing to put in a case pack" in r.json()["error"]
+
+
+# ---------------------------------------------------------------------- patients added from the browser
+ANNA = {
+    "name": "Anna K.", "birth_date": "1961-05-02", "sex": "female", "language": "en",
+    "conditions": ["Renal cell carcinoma (in follow-up)", "Chronic kidney disease stage 3",
+                   "Essential (primary) hypertension"],
+    "medications": ["Amlodipine 5 mg"],
+    "egfr_history": [{"date": "2025-03-01", "egfr": 62}, {"date": "2026-01-15", "egfr": 55, "creatinine": 1.2}],
+    "home_bp": {"sbp": 150, "dbp": 92},
+    "recent_lab": {"date": "2026-10-08", "egfr": 48, "creatinine": 1.4},
+}
+
+
+def add(client: TestClient, **changes: object) -> str:
+    r = client.post("/api/patients", json={**ANNA, **changes})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def test_an_added_patient_appears_everywhere(client: TestClient) -> None:
+    pid = add(client)
+    p = next(x for x in state(client)["patients"] if x["id"] == pid)
+    assert (p["name"], p["initials"], p["age"]) == ("Anna K.", "AK", 65)
+    assert p["headline"] == "Renal cell carcinoma (in follow-up), Chronic kidney disease stage 3" and p["script"]
+    desk = client.app.state.session  # type: ignore[attr-defined]
+    assert [c["display"] for c in desk.fhir.conditions(pid)] == ANNA["conditions"]
+    assert desk.fhir.observations(pid, "eGFR", desk.clock.now())["latest"]["value"] == 55
+    assert any(e["data"].get("patient") == pid for e in state(client)["history"] if e["kind"] == "patient_added")
+
+
+def test_golden_path_for_an_added_patient(client: TestClient) -> None:
+    pid = add(client)
+    for s in STEPS:
+        step(client, s["n"], pid)
+    notes = [e["text"] for e in events(client, "note") if e.get("patient") == pid]
+    assert any("no CT on file" in t for t in notes) and any("no DNA panel on file" in t for t in notes)
+    # ibuprofen, a stale eGFR on record, the lab photo, then a conflict on her own record
+    conflict = [e["payload"] for e in events(client, "a2a")
+                if e["type"] == "therapy_conflict" and e["to"] == "case_briefer" and e["patient"] == pid]
+    assert conflict and conflict[0]["conditions"] == ["CKD G3a (eGFR 48.0)", "hypertension"]
+    # her home readings are stored; the Companion reads them only once she consents (Meet's consent step)
+    assert client.app.state.session.wearables[pid] == {"sbp": 150, "dbp": 92}  # type: ignore[attr-defined]
+    pack = open_pack(client, pid)
+    assert "nephrologist_review" in pack["reviews"]
+    sign(client, pid)
+    assert "reviewed your case" in replies(client, pid)[-1]
+
+
+@pytest.mark.parametrize("changes, field", [
+    ({"recent_lab": {"date": "2026-10-08", "egfr": 400}}, "recent_lab.egfr"),
+    ({"birth_date": "2999-01-01"}, "birth_date"),
+    ({"name": ""}, "name"),
+    ({"sex": "robot"}, "sex"),
+    ({"conditions": ["x"] * 13}, "conditions"),
+    ({"ssn": "123"}, "ssn"),  # unknown fields are refused, not silently stored
+])
+def test_bad_patient_input_is_refused(client: TestClient, changes: dict, field: str) -> None:
+    r = client.post("/api/patients", json={**ANNA, **changes})
+    assert r.status_code == 422 and field.split(".")[0] in r.json()["error"]
+    assert len(state(client)["patients"]) == 2
+
+
+def test_added_patients_survive_reset(client: TestClient) -> None:
+    pid = add(client)
+    assert client.post("/api/reset", json={}).status_code == 200
+    assert pid in {p["id"] for p in state(client)["patients"]}
+    say(client, "Hello, I have some pain in my side.", pid)
+    assert replies(client, pid)

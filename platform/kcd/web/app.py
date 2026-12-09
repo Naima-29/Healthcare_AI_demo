@@ -14,12 +14,14 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from kcd.scenarios.edge_cases import FIXTURES, PATIENT, EdgeCases, real_model_checks
 from kcd.web import director, golden
 from kcd.web.hub import Hub
-from kcd.web.session import PATIENTS, DeskError, Session, real_model_available
+from kcd.web.patients import NewPatient
+from kcd.web.session import DeskError, Session, real_model_available
 
 STATIC = Path(__file__).resolve().parent / "static"
 MAX_TEXT = 4000
@@ -60,6 +62,7 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.added_patients = []
         app.state.session = await Session.create(hub)
         yield
         await app.state.session.close()
@@ -120,6 +123,18 @@ def create_app() -> FastAPI:
         desk().select_patient(_text(await _body(request), "patient"))
         return {"ok": True}
 
+    @app.post("/api/patients")
+    async def add_patient(request: Request) -> JSONResponse:
+        """A new synthetic patient (no real data: the desk has no login). Kept across Reset."""
+        try:
+            p = NewPatient.model_validate(await _body(request))
+        except ValidationError as e:
+            raise DeskError("; ".join(f"{'.'.join(map(str, x['loc'])) or 'patient'}: {x['msg']}"
+                                      for x in e.errors(include_url=False)), 422) from e
+        pid = desk().add_patient(p)
+        app.state.added_patients.append((pid, p))
+        return JSONResponse({"id": pid}, status_code=201)
+
     @app.post("/api/patient/erase")
     async def erase_patient(request: Request) -> dict[str, Any]:
         return desk().erase_patient((await _body(request)).get("patient"))
@@ -170,7 +185,7 @@ def create_app() -> FastAPI:
         """`<patient>/<evidence id>`, or the Board's own reference `cortex:evidence/<id>`."""
         patient, _, evidence_id = ref.partition("/")
         try:
-            if patient in PATIENTS and evidence_id:
+            if patient in desk().patients and evidence_id:
                 data, media = desk().evidence_image(patient, evidence_id)
             else:
                 data, media = desk().evidence_by_ref(ref)
@@ -229,7 +244,7 @@ def create_app() -> FastAPI:
     async def reset() -> dict[str, bool]:
         await app.state.session.close()
         hub.reset()
-        app.state.session = await Session.create(hub)
+        app.state.session = await Session.create(hub, app.state.added_patients)
         return {"ok": True}
 
     @app.post("/api/edge-cases/run")

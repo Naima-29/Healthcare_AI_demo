@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import importlib.util
 import io
 import json
@@ -54,6 +55,10 @@ from kcd.tools import board_tools, clinical_tools, genomics_tools, imaging_tools
 from kcd.util import sha256_hex
 from kcd.web.board import Metrics, ObservedAudit, ObservedBus, RunningClock, for_browser
 from kcd.web.hub import Hub
+from kcd.web.patients import NewPatient, fhir_bundle
+from kcd.web.patients import display as patient_display
+from kcd.web.patients import lab_photo as patient_lab_photo
+from kcd.web.patients import new_id as new_patient_id
 from kcd.web.seats import NSAID_RULE, WebCaseBriefer, WebChannel, WebCompanion, WebVerifier
 
 MARCO, SOFIA = "marco-r", "sofia-b"
@@ -122,14 +127,20 @@ def real_model_available() -> bool:
 
 class Session:
     @classmethod
-    async def create(cls, hub: Hub) -> Session:
+    async def create(cls, hub: Hub, added: list[tuple[str, NewPatient]] | None = None) -> Session:
+        """`added`: (id, patient) added from the browser earlier, so they come back after a Reset, same id."""
         self = cls()
         await self._start(hub)
+        for pid, p in added or []:
+            self.add_patient(p, pid=pid, announce=False)
         return self
 
     async def _start(self, hub: Hub) -> None:
+        from kcd.web import golden
+
         self.hub = hub
         self.active = MARCO
+        self.patients: dict[str, dict[str, Any]] = copy.deepcopy(golden.PATIENTS)  # id -> what the screens show
         self.lang = "it" if os.environ.get("KCD_LANG") == "it" else "en"
         self.ct_mode = "stub"
         self.imaging_lock = asyncio.Lock()
@@ -154,6 +165,8 @@ class Session:
         self.pacs = FolderPacs(root)
         self.switch = _ModelSwitch()
         self.lab_photos = self._lab_photos()
+        # read live by the wearables tools, so patients added later have their home blood pressure too
+        self.wearables: dict[str, dict[str, Any]] = {MARCO: HOME_BP, SOFIA: {"sbp": 152, "dbp": 94}}
         self._red_flags: dict[str, dict[str, Any]] = {}
 
         audit = ObservedAudit(hub, self.metrics, catalog, self._on_violation)
@@ -185,7 +198,7 @@ class Session:
         self.reader = ImagingReader(self.cortex, None, audit=audit, clock=self.clock)
         self.archivist = Archivist(self.cortex)
         verifier = WebVerifier(now=self.clock.now, on_result=self._on_verification)
-        wearables = {MARCO: HOME_BP, SOFIA: {"sbp": 152, "dbp": 94}}
+        wearables = self.wearables
         self.rt = {
             "companion": await desk.add_seat(
                 self.companion,
@@ -269,7 +282,7 @@ class Session:
         self.hub.publish("manifest", {"op": "reload", "seat": manifest.seat, "version": manifest.version})
 
     def _on_violation(self, seat: str, patient: str | None, message: str) -> None:
-        if patient in PATIENTS and hasattr(self, "board"):
+        if patient in getattr(self, "patients", {}) and hasattr(self, "board"):
             self._info(patient, "verification_failed", f"Blocked by policy: {seat}", {"seat": seat, "reason": message})
 
     def _info(self, patient: str, kind: str, title: str, data: dict[str, Any]) -> None:
@@ -294,7 +307,7 @@ class Session:
                 "unit": esc.unit,
                 "deadline": self._deadline(esc)}
         if item is None:  # the Board acknowledges through Core's EscalationService, by this id
-            who_ = self.fhir.patient(esc.patient_id)["name"] if esc.patient_id in PATIENTS else esc.patient_id
+            who_ = self.fhir.patient(esc.patient_id)["name"] if esc.patient_id in self.patients else esc.patient_id
             self.board.create_item({"kind": "escalation", "gate": "urgent_ack", "patient_id": esc.patient_id,
                                     "title": f"Urgent: red flag for {who_}", "artifact_id": esc.id, "data": data})
         else:
@@ -425,9 +438,30 @@ class Session:
         await self.patient_message(text, None, patient_id)
 
 
+    def add_patient(self, p: NewPatient, *, pid: str | None = None, announce: bool = True) -> str:
+        """A new synthetic patient: their FHIR record in the working folder, and their place on the screens."""
+        pid = pid or new_patient_id(p.name)
+        folder = self.root / pid
+        folder.mkdir()
+        (folder / "fhir-bundle.json").write_text(json.dumps(fhir_bundle(pid, p), indent=1), encoding="utf-8")
+        self.patients[pid] = patient_display(p)
+        self.lab_photos[pid] = patient_lab_photo(p)
+        if p.home_bp:
+            self.wearables[pid] = p.home_bp.model_dump()
+        if announce:
+            self.hub.publish("patient_added", {"patient": pid, "name": p.name})
+        return pid
+
+    def has_ct(self, patient: str) -> bool:
+        return any(s.modality.upper() == "CT" for s in self.pacs.list_studies(patient))
+
+    def has_panel(self, patient: str) -> bool:
+        folder = self.root / patient
+        return any(folder.glob("panel*.json")) or any(folder.glob("*.vcf"))
+
     def _patient(self, patient: str | None) -> str:
         chosen = patient or self.active
-        if chosen not in PATIENTS:
+        if chosen not in self.patients:
             raise DeskError(f"unknown patient {chosen!r}", 404)
         return chosen
 
@@ -547,7 +581,7 @@ class Session:
         """An image by its Board reference ("cortex:evidence/<id>"): evidence ids are global, so look in each
         patient's partition."""
         ev_id = ref.removeprefix("cortex:evidence/")
-        for patient in PATIENTS:
+        for patient in self.patients:
             try:
                 return self.evidence_image(patient, ev_id)
             except LookupError:
@@ -665,7 +699,7 @@ class Session:
     def memory_view(self) -> list[dict[str, Any]]:
         """Every non-empty partition: each patient's (layer 3) and the hospital's (layer 2), as Cortex keeps them."""
         out = []
-        for layer, partition in (*((3, p) for p in PATIENTS), (2, DEFAULT_HOSPITAL)):
+        for layer, partition in (*((3, p) for p in self.patients), (2, DEFAULT_HOSPITAL)):
             evidence = [{k: v for k, v in e.items() if k not in ("content", "meta")}
                         for e in self.cortex.list_evidence(layer, partition)]
             knowledge = self.cortex.list_knowledge(layer, partition)
@@ -679,7 +713,7 @@ class Session:
 
         now = self.clock.now()
         return {
-            "patient": self.active, "patients": golden.patients_view(), "steps": golden.STEPS,
+            "patient": self.active, "patients": golden.patients_view(self), "steps": golden.STEPS,
             "running": self.running[0] if self.running else None,
             "running_patient": self.running[1] if self.running else None, "light": False,
             "seats": [self.seat_view(s) for s in self.desk.registry.seats() if s != "chief_of_staff"],

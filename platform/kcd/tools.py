@@ -94,7 +94,7 @@ def clinical_tools(
     wearables_consent: Callable[[str], bool] | None = None,
 ) -> dict[str, Tool]:
     """Tools for the Renal Guardian and the Safety Verifier. `wearables` maps patient id -> 7-day summary."""
-    summaries = dict(wearables or {})
+    summaries = wearables if wearables is not None else {}  # live: patients can be added later
 
     async def get_observations(patient_id: str, code: str) -> dict[str, Any]:
         return fhir.observations(patient_id, code, now())

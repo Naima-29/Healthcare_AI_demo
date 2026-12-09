@@ -1,6 +1,7 @@
 // Kidney Care Desk: the screens the frontend did not have yet.
 //   Director (Chief of Staff chat), CT (studies, upload, model switch),
-//   Admin (edge-case run, erase a patient), and the Board card for "verification_failed" items.
+//   Admin (edge-case run, add a synthetic patient, erase a patient), and the Board card for
+//   "verification_failed" items.
 // app.js creates it once: X = createExtras({ S, api, $, $$, esc, toast, time, pname, first, refresh, redraw }).
 export function createExtras(c) {
   const { S, api, $, $$, esc, toast, pname, first, refresh, redraw } = c;
@@ -144,9 +145,33 @@ export function createExtras(c) {
           <label class="hint"><input type="checkbox" id="edge-real"> also run Chrislin's real model on her 4 test slices (about 1 minute)</label>
           <div style="margin:10px 0;display:flex;gap:10px;align-items:center"><button class="btn primary" id="edge-run">Run edge cases</button><span id="edge-status" class="hint"></span></div>
           <div id="edge-report"></div></div>
+        <div class="panel" style="margin-top:16px" id="add-patient"><h3>Add a patient</h3>
+          <p class="hint">Creates a made-up patient with a health record the agents can read. <b>Synthetic data only</b>: the desk has no login. Kept until the server stops (Reset keeps them).</p>
+          <form id="ap-form" class="apform" autocomplete="off">
+            <label>Name<input name="name" required minlength="2" maxlength="60" placeholder="e.g. Anna K."></label>
+            <label>Birth date<input name="birth_date" type="date" required></label>
+            <label>Sex<select name="sex"><option value="female">female</option><option value="male">male</option><option value="other">other</option></select></label>
+            <label>Language<select name="language"><option value="en">English</option><option value="it">Italian</option></select></label>
+            <label class="wide">Short description <span class="hint">(optional, shown under the name)</span><input name="headline" maxlength="80" placeholder="e.g. CKD stage 3, hypertension"></label>
+            <label class="wide">Conditions <span class="hint">(one per line)</span><textarea name="conditions" rows="3"></textarea>
+              <span class="chips">${['Renal cell carcinoma (in follow-up)', 'Chronic kidney disease stage 3', 'Essential (primary) hypertension', 'Type 2 diabetes'].map((c) => `<button type="button" class="chipx" data-cond="${esc(c)}">+ ${esc(c)}</button>`).join('')}</span></label>
+            <label class="wide">Medicines <span class="hint">(one per line, e.g. Amlodipine 5 mg)</span><textarea name="medications" rows="2"></textarea></label>
+            <label class="wide">eGFR results from the record <span class="hint">(one per line: date, value; e.g. 2026-04-10, 58)</span><textarea name="egfr" rows="3"></textarea></label>
+            <label>Home BP systolic<input name="sbp" type="number" min="60" max="260" placeholder="e.g. 148"></label>
+            <label>Home BP diastolic<input name="dbp" type="number" min="30" max="160" placeholder="e.g. 91"></label>
+            <label class="wide">Recent lab photo <span class="hint">(optional, what the 📷 button sends: date, eGFR, creatinine; e.g. 2026-10-09, 49, 1.3)</span><input name="lab" placeholder="date, eGFR, creatinine"></label>
+            <label class="wide">First messages for the golden path <span class="hint">(optional, one per line)</span><textarea name="script" rows="2"></textarea></label>
+            <div class="wide" style="display:flex;gap:10px;align-items:center"><button class="btn primary" type="submit">Add patient</button><span id="ap-status" class="hint"></span></div>
+          </form></div>
         <div class="panel" style="margin-top:16px"><h3>Right to erasure</h3>
           <p class="hint">Deletes the patient's evidence, rules, images, Board items, messages and phone history. Keeps an anonymous receipt. Hospital-wide rules stay.</p>
           <div id="erase-list"></div></div>`;
+      const form = $('#ap-form', el);
+      $$('[data-cond]', form).forEach((b) => b.onclick = () => {
+        const ta = form.elements.conditions;
+        ta.value = [...ta.value.split('\n').filter((x) => x.trim()), b.dataset.cond].join('\n');
+      });
+      form.onsubmit = (ev) => { ev.preventDefault(); addPatient(form); };
       $('#edge-run', el).onclick = async () => {
         try { await api('/api/edge-cases/run', { with_real_model: $('#edge-real', el).checked }); toast('Edge cases started'); }
         catch (e) { toast(e.message); }
@@ -166,6 +191,33 @@ export function createExtras(c) {
     })() : '';
     $('#erase-list', el).innerHTML = S.data.patients.map((p) => `<div class="xrow"><span class="av">${esc(p.initials)}</span><div style="flex:1"><b>${esc(p.name)}</b><div class="hint">${esc(p.headline)}</div></div><button class="btn small ghost" data-erase="${esc(p.id)}">Erase patient</button></div>`).join('');
     $$('#erase-list [data-erase]', el).forEach((b) => b.onclick = () => erase(b.dataset.erase));
+  }
+
+  function patientBody(form) {
+    const f = form.elements, lines = (t) => t.value.split('\n').map((x) => x.trim()).filter(Boolean);
+    const nums = (line) => line.split(/[,;\s]+/).filter(Boolean);
+    const lab = (parts) => ({ date: parts[0], egfr: Number(parts[1]), ...(parts[2] ? { creatinine: Number(parts[2]) } : {}) });
+    const body = { name: f.name.value.trim(), birth_date: f.birth_date.value, sex: f.sex.value, language: f.language.value,
+      conditions: lines(f.conditions), medications: lines(f.medications), script: lines(f.script),
+      egfr_history: lines(f.egfr).map((l) => lab(nums(l))) };
+    if (f.headline.value.trim()) body.headline = f.headline.value.trim();
+    if (f.sbp.value && f.dbp.value) body.home_bp = { sbp: Number(f.sbp.value), dbp: Number(f.dbp.value) };
+    if (f.lab.value.trim()) body.recent_lab = lab(nums(f.lab.value));
+    return body;
+  }
+
+  async function addPatient(form) {
+    const status = $('#ap-status'), btn = $('button[type=submit]', form);
+    btn.disabled = true; status.textContent = 'Saving…';
+    try {
+      const r = await api('/api/patients', patientBody(form));
+      S.data = await api('/api/state');
+      S.patient = r.id;  // the new patient becomes the current one
+      form.reset(); status.textContent = '';
+      toast(`${pname(r.id)} added. Write to the Companion, or press Autoplay.`);
+      redraw();
+    } catch (e) { status.textContent = ''; toast(e.message); }
+    btn.disabled = false;
   }
 
   async function erase(pid) {
@@ -198,7 +250,7 @@ export function createExtras(c) {
 
   function onEvent(e) {
     if (e.kind === 'director_in' || e.kind === 'director_out') { if (S.view === 'director') directorMsgs(); if (e.data?.seat) refresh(); }
-    else if (e.kind === 'manifest' || ['memory', 'ct_model', 'erased', 'patient_selected'].includes(e.kind)) refresh();
+    else if (e.kind === 'manifest' || ['memory', 'ct_model', 'erased', 'patient_selected', 'patient_added'].includes(e.kind)) refresh();
     else if (e.kind === 'note' && e.data.seat === 'imaging_reader' && S.view === 'ct') ctLog();
     else if (e.kind === 'edge_cases') {
       if (e.data.op === 'done') { toast(`Edge cases: ${e.data.passed} of ${e.data.total} passed`); refresh(); }
