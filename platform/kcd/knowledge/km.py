@@ -23,6 +23,7 @@ from typing import Any
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parents[3] / "knowledge"
 RULES_PATH = KNOWLEDGE_DIR / "rules.json"
+SOURCES_DIR = KNOWLEDGE_DIR / "sources"  # generated from public APIs by `python -m kcd.sources.refresh`
 TRIGGER_TYPES = ("egfr_below", "hypertension", "medication_contains")
 
 
@@ -68,20 +69,45 @@ def _fill(template: str, values: dict[str, Any]) -> str:
 
 
 class KnowledgeModel:
-    def __init__(self, data: dict[str, Any]):
+    def __init__(self, data: dict[str, Any], sources: dict[str, dict[str, Any]] | None = None):
+        """`sources`: the generated files of knowledge/sources/ by name (rxnorm_nsaids.json, openfda_labels.json).
+        They only add: more names for a drug class, and label citations. rules.json stays the authority."""
         validate(data)
         self.data = data
         self.citations: dict[str, str] = dict(data["citations"])
+        names = {c["class"]: list(c["names"]) for c in data["drug_classes"]}
+        self.ingredient_of: dict[str, str] = {}  # any known name, lower case -> the ingredient it contains
+        self.label_citation: dict[str, str] = {}  # ingredient -> citation key of its label's kidney warning
+        sources = sources or {}
+        nsaids = sources.get("rxnorm_nsaids.json")
+        if nsaids:
+            for ing in nsaids["ingredients"]:
+                for n in (ing["name"], *ing["brands"]):
+                    names.setdefault(nsaids["drug_class"], []).append(n)
+                    self.ingredient_of.setdefault(n.lower(), ing["name"])
+            for n in names.get(nsaids["drug_class"], []):  # Italian / Spanish forms: "ibuprofene" -> ibuprofen
+                ing = next((i["name"] for i in nsaids["ingredients"] if n.lower().startswith(i["name"])), None)
+                if ing:
+                    self.ingredient_of.setdefault(n.lower(), ing)
+        for entry in (sources.get("openfda_labels.json") or {}).get("labels", []):
+            if entry["key"] in self.citations:
+                raise KnowledgeError(f'label citation key {entry["key"]} clashes with rules.json')
+            self.citations[entry["key"]] = entry["citation"]
+            self.label_citation[entry["ingredient"]] = entry["key"]
         self.drug_classes = [
             DrugClass(c["class"], c["label"], re.compile(
-                r"\b(" + "|".join(re.escape(n) for n in sorted(c["names"], key=len, reverse=True)) + r")\b",
-                re.IGNORECASE))
+                r"\b(" + "|".join(re.escape(n) for n in sorted(set(names[c["class"]]), key=len, reverse=True))
+                + r")\b", re.IGNORECASE))
             for c in data["drug_classes"]
         ]
 
     @classmethod
-    def load(cls, path: str | Path = RULES_PATH) -> KnowledgeModel:
-        return cls(json.loads(Path(path).read_text(encoding="utf-8")))
+    def load(cls, path: str | Path = RULES_PATH, sources_dir: str | Path | None = SOURCES_DIR) -> KnowledgeModel:
+        """rules.json, plus the generated files in knowledge/sources/ when there are any."""
+        folder = Path(sources_dir) if sources_dir is not None else None
+        sources = ({p.name: json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))}
+                   if folder is not None and folder.is_dir() else {})
+        return cls(json.loads(Path(path).read_text(encoding="utf-8")), sources)
 
     @property
     def version(self) -> str:
@@ -104,8 +130,12 @@ class KnowledgeModel:
 
     # drug-disease conflicts (deck slide 4) -----------------------------------------------------
     def check_conflicts(self, *, drug_class: str, egfr: float | None = None, sbp: float | None = None,
-                        conditions: Iterable[str] = (), medications: Iterable[str] = ()) -> list[dict[str, Any]]:
+                        conditions: Iterable[str] = (), medications: Iterable[str] = (),
+                        drug: str | None = None) -> list[dict[str, Any]]:
+        """`drug`: the name the patient used, when known; its label's kidney warning is cited too."""
         conditions, medications = list(conditions), list(medications)
+        name = (drug or "").lower()
+        label = self.label_citation.get(self.ingredient_of.get(name, name))
         out = []
         for rule in self.data["conflict_rules"]:
             if rule["drug_class"] != drug_class:
@@ -117,6 +147,8 @@ class KnowledgeModel:
                     reasons.append(reason)
                     cites.append(self.citations[t["citation"]])
             if reasons:
+                if label:
+                    cites.append(self.citations[label])
                 sev = rule["severity"]
                 out.append({
                     "drug": rule["display_drug"], "conditions": reasons,
