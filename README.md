@@ -10,7 +10,7 @@ Safety rules are enforced in code, never only in a prompt.
 - Andrea's v2 demo (read-only reference, the source of our vocabulary): [demo/README.md](demo/README.md)
 - `dev` integration of all branches, discrepancies and how to run the golden path: [INTEGRATION.md](INTEGRATION.md)
 - The seats built on Core and the Python golden-path demo: [platform/kcd/README.md](platform/kcd/README.md)
-- What the app does, in plain words (features, data sources, adding patients): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- What the app does, in plain words (features, data sources, adding patients): [docs/Kidney_Care_Desk_Guide.docx](docs/Kidney_Care_Desk_Guide.docx) (Word), with a list of edge cases to test
 
 > Research prototype. Synthetic or sandbox data only, until clinical validation and regulatory review are done.
 
