@@ -14,3 +14,18 @@ Verifier's "every citation exists in the Knowledge Model" check passes for genom
 
 Both files are **drafts**: `reviewed_by` is empty and every rule must be reviewed by a clinician (and the variant
 rules by a geneticist) before any real use.
+
+## Public sources (`sources/`)
+
+Generated from free public APIs by `python -m kcd.sources.refresh` (run from `platform/`), then reviewed like any
+other change here. The seats never call these APIs while they work, so nothing a patient writes leaves the desk.
+They only add to `rules.json`: more names for the NSAID class, and label citations. Delete the folder and the
+Knowledge Model behaves exactly as before.
+
+| File | Source | What it adds |
+|---|---|---|
+| `sources/rxnorm_nsaids.json` | RxNorm / RxClass (US National Library of Medicine) | The NSAID ingredients of ATC class M01A and their US brand names, so "Advil", "celecoxib" or "Celebrex" count as NSAIDs. Not-NSAIDs in M01A (glucosamine, chondroitin...) and risky brand names are listed separately, for review. |
+| `sources/openfda_labels.json` | openFDA drug labels (US FDA) | The kidney warnings of each NSAID's US label. A drug-disease conflict for that drug cites its label, and the Safety Verifier accepts it because the citation exists here. |
+
+To review: RxNorm also lists veterinary brands (Metacam, Equizone) and eye or skin products (Acular, Pennsaid);
+they are kept, which errs on the side of a warning. Both files are drafts (`reviewed_by` is empty).

@@ -105,7 +105,8 @@ class RenalGuardian(Seat):
         sbp = (wear.get("summary_7d") or {}).get("sbp")
         sent: set[str | None] = set()  # rule ids already flagged: two NSAIDs give one NSAID conflict
         for pend in waiting:
-            conflicts = await ctx.tool("km.check_conflicts", drug_class=pend.drug.drug_class, egfr=lab["egfr"],
+            conflicts = await ctx.tool("km.check_conflicts", drug_class=pend.drug.drug_class, drug=pend.drug.drug,
+                                       egfr=lab["egfr"],
                                        sbp=sbp, conditions=[c["display"] for c in conditions if c.get("display")],
                                        medications=[m["name"] for m in medications if m.get("name")])
             series = [{"date": x["date"], "value": x["value"]} for x in pend.egfr_record.get("series", [])]
