@@ -686,6 +686,7 @@ class Session:
             "board": [for_browser(i, now) for i in self.board.items], "memory": self.memory_view(),
             "clinicians": [{"id": c.id, "name": c.name, "role": ROLES[c.role]} for c in CLINICIANS],
             "history": list(self.hub.history),
+            "citation_links": self.km.links(),
             "integrity": {"audit_chain_ok": self.desk.audit.verify_chain(),
                           "dead_letters": len(self.desk.bus.dead_letters)},
             # served for the API and its tests; Chrislin's frontend has no screen for these

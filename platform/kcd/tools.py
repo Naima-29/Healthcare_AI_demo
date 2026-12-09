@@ -9,7 +9,8 @@ an MCP client call; these bindings wrap local adapters so the desk runs today:
     imaging    ct.quality_ood_check    kcd.imaging.quality.check_image          Imaging Reader
     imaging    ct.classify             CtModel.predict (model from Person 5)    Imaging Reader
     genomics   genomics.get_panel      PanelSource.get_panel                    Genomics Interpreter
-    km         km.interpret_variant    knowledge/variant_rules.json             Genomics Interpreter
+    km         km.interpret_variant    knowledge/variant_rules.json + local     Genomics Interpreter
+                                       ClinVar copy (knowledge/sources/)
     fhir       fhir.get_conditions     FolderFhir                               Genomics Interpreter, Renal Guardian
     fhir       fhir.get_medications    FolderFhir                               Renal Guardian
     fhir       fhir.get_observations   FolderFhir (age relative to the clock)   Renal Guardian
@@ -31,6 +32,7 @@ from datetime import datetime
 from typing import Any
 
 from kcd.fhir import FolderFhir
+from kcd.genomics.clinvar import ClinVarIndex
 from kcd.genomics.panel import Panel
 from kcd.genomics.rules import VariantRules, interpret
 from kcd.genomics.source import PanelSource
@@ -63,15 +65,19 @@ def imaging_tools(pacs: PacsSource, model: CtModel,
             "ct.quality_ood_check": quality_ood_check, "ct.classify": classify}
 
 
-def genomics_tools(panels: PanelSource, fhir: FolderFhir, rules: VariantRules | None = None) -> dict[str, Tool]:
+def genomics_tools(panels: PanelSource, fhir: FolderFhir, rules: VariantRules | None = None,
+                   clinvar: ClinVarIndex | None | bool = True) -> dict[str, Tool]:
+    """`clinvar`: the local ClinVar copy (default: loaded from knowledge/sources/ when it is there; False: none)."""
     variant_rules = rules or VariantRules.load()
+    index = ClinVarIndex.load() if clinvar is True else (clinvar or None)
 
     async def get_panel(patient_id: str) -> dict[str, Any]:
         raw, panel = panels.get_panel(patient_id)
         return {"raw": raw, "panel": panel}
 
     async def interpret_variant(panel: Panel, history: dict[str, bool]) -> dict[str, Any]:
-        return interpret(panel, variant_rules, {"history": history})
+        data = interpret(panel, variant_rules, {"history": history})
+        return index.annotate(data) if index else data
 
     async def get_conditions(patient_id: str) -> list[dict[str, Any]]:
         return fhir.conditions(patient_id)

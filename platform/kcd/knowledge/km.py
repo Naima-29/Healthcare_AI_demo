@@ -89,6 +89,12 @@ class KnowledgeModel:
                 ing = next((i["name"] for i in nsaids["ingredients"] if n.lower().startswith(i["name"])), None)
                 if ing:
                     self.ingredient_of.setdefault(n.lower(), ing)
+        clinvar = sources.get("clinvar_summary.json")
+        if clinvar:  # cited by the Genomics Interpreter next to each variant ClinVar knows
+            self.citations["CLINVAR"] = clinvar["meta"]["citation"]
+        # citation key -> its PubMed record (pmid, title, url), for the journal articles PubMed matched
+        self.references: dict[str, dict[str, Any]] = {
+            k: r for k, r in (sources.get("pubmed_citations.json") or {}).get("references", {}).items() if r["pmid"]}
         for entry in (sources.get("openfda_labels.json") or {}).get("labels", []):
             if entry["key"] in self.citations:
                 raise KnowledgeError(f'label citation key {entry["key"]} clashes with rules.json')
@@ -211,6 +217,10 @@ class KnowledgeModel:
     def query(self, term: str) -> list[dict[str, str]]:
         t = str(term or "").lower()
         return [{"id": k, "citation": v} for k, v in self.citations.items() if t in k.lower() or t in v.lower()]
+
+    def links(self) -> dict[str, str]:
+        """Citation text -> its PubMed page, for the citations PubMed matched."""
+        return {self.citations[k]: r["url"] for k, r in self.references.items() if k in self.citations}
 
     def has_citation(self, text: str) -> bool:
         """Exact match only: a citation that merely contains a real source's text is not that source."""
