@@ -71,7 +71,7 @@ def test_no_label_citation_when_there_is_no_label(km: KnowledgeModel, drug: str 
 def test_label_citations_never_replace_rules_json(km: KnowledgeModel) -> None:
     rules = KnowledgeModel.load(sources_dir=None)
     assert all(km.citations[k] == v for k, v in rules.citations.items())
-    assert all(k.startswith("FDA_LABEL_") for k in set(km.citations) - set(rules.citations))
+    assert all(k.startswith("FDA_LABEL_") or k == "CLINVAR" for k in set(km.citations) - set(rules.citations))
 
 
 # ---------------------------------------------------------------------- the fetch code, on canned answers

@@ -351,7 +351,8 @@ const chipFor = (it) => {
   return `<span class="chip done">${esc(it.status[0].toUpperCase() + it.status.slice(1))}</span>`;
 };
 const signedLine = (it) => it.signed_by ? `<span class="signed">✓ ${esc(it.status[0].toUpperCase() + it.status.slice(1))} by ${esc(nameOf(it.signed_by))}</span>${it.decision_id ? `<span class="hint mono">release ${esc(it.decision_id)}</span>` : ''}` : `<span class="hint">${esc(it.status)}</span>`;
-const cites = (c) => (c || []).map((x) => `<span class="cite">${esc(x)}</span>`).join('');
+const cites = (c) => (c || []).map((x) => { const url = S.data?.citation_links?.[x];  // PubMed, when matched
+  return url ? `<a class="cite" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(x)}</a>` : `<span class="cite">${esc(x)}</span>`; }).join('');
 
 function card(it) {
   const d = it.data || {}, open = it.status === 'open';
