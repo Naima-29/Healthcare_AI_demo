@@ -141,6 +141,7 @@ class PatientSession:
     distress: dict[str, Any] | None = None
     red_flag_sent: bool = False
     reported: bool = False
+    reported_codes: set[str] = field(default_factory=set)  # what the last symptom report already told the team
     transcript: list[str] = field(default_factory=list)
     wearables_consent: bool = False
     awaiting_wearables_consent: bool = False
@@ -365,12 +366,16 @@ class Companion(Seat):
                 except PolicyViolation:
                     pass
 
-        if "ask_imaging_result" in parsed["intents"]:
-            await self._say(ctx, patient_id, lang["imaging_hold"])
-            return
-
-        if "ask_genetics" in parsed["intents"]:
-            await self._say(ctx, patient_id, lang["genetics_hold"])
+        # A question about a result gets its fixed reply, but symptoms in the same message are still checked,
+        # and first: a red flag's safety advice must come before it.
+        holds = [lang[key] for intent, key in (("ask_imaging_result", "imaging_hold"),
+                                               ("ask_genetics", "genetics_hold"))
+                 if intent in parsed["intents"]]
+        has_new_findings = (bool(parsed["symptoms"]) or parsed["pain_score"] is not None
+                            or parsed["weight_loss_kg"] is not None)
+        if holds and not has_new_findings and not parsed["drug"]:
+            for hold in holds:
+                await self._say(ctx, patient_id, hold)
             return
 
         medication_reported = False
@@ -424,16 +429,27 @@ class Companion(Seat):
         session.minimizer = session.minimizer or parsed["minimizer"]
 
         if not session.symptoms and session.pain_score is None:
-            if not medication_reported and not rule_reply_sent:
+            if not medication_reported and not rule_reply_sent and not holds:
                 await self._say(ctx, patient_id, lang["hello"])
-            return
+        else:
+            await self._evaluate(
+                ctx,
+                patient_id=patient_id,
+                episode_id=episode_id,
+                channel=channel,
+            )
+        for hold in holds:
+            await self._say(ctx, patient_id, hold)
 
-        await self._evaluate(
-            ctx,
-            patient_id=patient_id,
-            episode_id=episode_id,
-            channel=channel,
-        )
+    @staticmethod
+    def _finding_keys(session: PatientSession) -> set[str]:
+        keys = {s["code"] for s in session.symptoms}
+        if session.pain_score is not None:
+            keys.add(f"pain:{session.pain_score}")
+        return keys
+
+    def _has_unreported(self, session: PatientSession) -> bool:
+        return bool(self._finding_keys(session) - session.reported_codes)
 
     async def _evaluate(
         self, ctx: SeatContext, *, patient_id: str, episode_id: str, channel: str
@@ -462,6 +478,11 @@ class Companion(Seat):
             await self.report_symptoms(ctx, patient_id=patient_id, episode_id=episode_id, channel=channel)
             return
 
+        if session.reported and self._has_unreported(session):
+            await self.report_symptoms(ctx, patient_id=patient_id, episode_id=episode_id, channel=channel)
+            await self._say(ctx, patient_id, lang["noted"])
+            return
+
         has = {s["code"] for s in session.symptoms}
         next_question = (
             "q1" if "flank_pain" not in has and "q1" not in session.asked else
@@ -482,6 +503,7 @@ class Companion(Seat):
     ) -> None:
         session = self.session(patient_id)
         session.reported = True
+        session.reported_codes = self._finding_keys(session)
         distress = session.distress or {"score": 0.0, "level": "low", "underreporting": False}
         symptoms = [
             Symptom(
