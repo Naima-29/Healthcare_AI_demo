@@ -268,6 +268,64 @@ class CompanionTest(unittest.IsolatedAsyncioTestCase):
                 for m in self.channel.outbox)
         )
 
+    async def say_all(self, companion, runtime, *texts):
+        for text in texts:
+            await companion.on_patient_text(runtime.context(), patient_id="pt_marco", episode_id="ep_1", text=text)
+            await self.desk.bus.drain()
+
+    def sent_to_briefer(self, type_):
+        return [env for env in self.desk.delivered_to("case_briefer") if env.type == type_]
+
+    async def test_red_flag_in_a_message_asking_for_a_result_is_not_lost(self):
+        """Asking for the CT or DNA result must not swallow the symptoms in the same message."""
+        for question, held in (("What did my CT scan show?", "cannot interpret or disclose imaging results"),
+                               ("What does my DNA say?", "specialist")):
+            with self.subTest(question=question):
+                await self.desk.close()
+                self.desk = await Desk.create()
+                self.channel = PatientChannel()
+                companion, runtime = await self.start_companion(history_provider=lambda _patient: {"rcc": True})
+                await self.say_all(companion, runtime,
+                                   f"{question} Also there is blood in my urine and my flank pain is 8 out of 10.")
+
+                self.assertEqual(len(self.desk.pager.pages), 1)
+                self.assertTrue(self.sent_to_briefer(MessageType.RED_FLAG_ESCALATION))
+                self.assertTrue(self.sent_to_briefer(MessageType.SYMPTOM_REPORT))
+                texts = [m["text"] for m in self.channel.outbox]
+                safety = next(i for i, t in enumerate(texts) if "medical assessment today" in t)
+                hold = next(i for i, t in enumerate(texts) if held in t)
+                self.assertLess(safety, hold)  # the safety advice comes first
+
+    async def test_result_question_alone_still_gets_only_the_hold_reply(self):
+        companion, runtime = await self.start_companion()
+        await self.say_all(companion, runtime, "What did my CT scan show?")
+        self.assertEqual([m["text"] for m in self.channel.outbox][-1:],
+                         [m["text"] for m in self.channel.outbox if "imaging results" in m["text"]])
+        self.assertEqual(len(self.channel.outbox), 1)
+        self.assertFalse(self.sent_to_briefer(MessageType.SYMPTOM_REPORT))
+
+    async def test_new_symptoms_after_a_report_are_reported_too(self):
+        """After the first report, new symptoms in a later message (with or without a medicine) still reach the
+        care team; a red flag already raised in this conversation does not page the doctor again."""
+        companion, runtime = await self.start_companion(history_provider=lambda _patient: {"rcc": True})
+        await self.say_all(companion, runtime, "Blood in my urine and my flank pain is 8 out of 10.")
+        self.assertEqual((len(self.desk.pager.pages), len(self.sent_to_briefer(MessageType.SYMPTOM_REPORT))), (1, 1))
+
+        await self.say_all(companion, runtime, "I took ibuprofen 400 and now I have a fever.")
+        reports = self.sent_to_briefer(MessageType.SYMPTOM_REPORT)
+        self.assertEqual(len(reports), 2)
+        self.assertIn("fever", {s["code"] for s in reports[-1].payload["symptoms"]})
+        self.assertTrue(any(env.type == MessageType.MEDICATION_REPORT
+                            for env in self.desk.delivered_to("renal_guardian")))
+        self.assertEqual(len(self.desk.pager.pages), 1)  # paged once for this conversation
+
+    async def test_repeating_the_same_symptoms_sends_no_duplicate_report(self):
+        companion, runtime = await self.start_companion(history_provider=lambda _patient: {"rcc": True})
+        await self.say_all(companion, runtime, "Blood in my urine and my flank pain is 8 out of 10.",
+                           "Still blood in my urine and flank pain 8 out of 10.")
+        self.assertEqual(len(self.sent_to_briefer(MessageType.SYMPTOM_REPORT)), 1)
+        self.assertEqual(len(self.desk.pager.pages), 1)
+
     async def test_data_request_and_demo_lab_upload(self):
         companion, runtime = await self.start_companion(
             demo_lab_reports={"pt_marco": {"egfr": 52, "creatinine": 1.41, "date": "2026-10-08"}}
